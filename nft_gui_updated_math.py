@@ -1,37 +1,38 @@
-\
-# nft_gui.py
-# A desktop NFT generator with a clean GUI.
+# TraitEngine — Generative NFT Studio
+# A desktop NFT generator with a modern GUI.
 # Features:
-# - Add/remove/reorder layers (bottom -> top)
-# - Add images per layer (PNG/WebP), edit display name + rarity weight (%)
-# - Live calculation of max unique combinations
+# - Add/remove/reorder layers (bottom -> top), import a whole folder as a layer
+# - Per-trait display name + rarity weight
+# - Live, animated count of max unique combinations
+# - Live preview (shuffle a random combo) and live view of each NFT while generating
 # - Weighted sampling with uniqueness guarantee (no duplicate trait combos)
-# - Generate PNGs and ERC-721 style metadata JSON
+# - Generate PNGs + ERC-721 style metadata JSON + provenance file
 # - Save/Load project config (.json)
 #
 # Usage:
 #   pip install PySide6 Pillow
-#   python nft_gui.py
-#
-# Windows tip: Use "Python (64-bit)" from Microsoft Store or python.org installer.
-# Assets should be transparent PNGs sized to your final canvas, or they'll be resized.
+#   python nft_gui_updated_math.py
 
 from __future__ import annotations
 from dataclasses import dataclass, field, asdict
 from typing import List, Tuple
 from pathlib import Path
-import json, os, random, hashlib
+import io, json, os, random, hashlib, subprocess, sys, time
 
 from PIL import Image
 
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem,
     QPushButton, QFileDialog, QLabel, QLineEdit, QTableWidget, QTableWidgetItem,
-    QHeaderView, QMessageBox, QProgressBar, QSpinBox, QFormLayout, QSplitter,
-    QAbstractItemView, QCheckBox
+    QHeaderView, QMessageBox, QProgressBar, QSpinBox, QGridLayout, QFrame,
+    QAbstractItemView, QCheckBox, QInputDialog, QScrollArea, QSizePolicy
 )
-from PySide6.QtGui import QPixmap, QIcon
-from PySide6.QtCore import Qt, QThread, Signal, QSize
+from PySide6.QtGui import QPixmap, QIcon, QFont
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QVariantAnimation, QEasingCurve, QTimer
+
+IMG_EXT = (".png", ".webp")
+
+# ---------------------------------------------------------------- data model
 
 @dataclass
 class Item:
@@ -58,7 +59,7 @@ class Project:
             if n == 0:
                 return 0
             total *= n
-        return total
+        return total if self.layers else 0
 
     def counts(self) -> List[int]:
         return [len(layer.items) for layer in self.layers]
@@ -83,7 +84,8 @@ class Project:
         for l in data.get("layers", []):
             layer = Layer(name=l["name"])
             for it in l.get("items", []):
-                layer.items.append(Item(path=it["path"], name=it.get("name") or Path(it["path"]).stem, weight=float(it.get("weight", 1))))
+                layer.items.append(Item(path=it["path"], name=it.get("name") or Path(it["path"]).stem,
+                                        weight=float(it.get("weight", 1))))
             proj.layers.append(layer)
         return proj
 
@@ -99,6 +101,13 @@ def choose_weighted(items: List[Item]) -> Item:
             return it
     return items[-1]
 
+def pick_traits(project: Project) -> List[tuple]:
+    picks = []
+    for layer in project.layers:
+        item = choose_weighted(layer.items) if project.enable_rarity else random.choice(layer.items)
+        picks.append((layer.name, item))
+    return picks
+
 def composite_images(paths: List[str], size: Tuple[int, int]) -> Image.Image:
     base = Image.new("RGBA", size, (0, 0, 0, 0))
     for p in paths:
@@ -108,12 +117,30 @@ def composite_images(paths: List[str], size: Tuple[int, int]) -> Image.Image:
         base.alpha_composite(layer_img)
     return base
 
+def pil_to_pixmap(img: Image.Image) -> QPixmap:
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    pm = QPixmap()
+    pm.loadFromData(buf.getvalue())
+    return pm
+
+def open_in_explorer(path: str):
+    if sys.platform.startswith("win"):
+        os.startfile(path)  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", path])
+    else:
+        subprocess.Popen(["xdg-open", path])
+
+# ---------------------------------------------------------------- worker
+
 class GeneratorThread(QThread):
-    progress = Signal(int, int)  # current, total
-    finished_ok = Signal(str)    # output_dir
+    progress = Signal(int, int, str)   # current, total, image path
+    finished_ok = Signal(str, int)     # output_dir, generated
     error = Signal(str)
 
-    def __init__(self, project: Project, supply: int, out_dir: str, collection_name: str, description: str, base_external_url: str, parent=None):
+    def __init__(self, project: Project, supply: int, out_dir: str, collection_name: str,
+                 description: str, base_external_url: str, parent=None):
         super().__init__(parent)
         self.project = project
         self.supply = supply
@@ -121,6 +148,10 @@ class GeneratorThread(QThread):
         self.collection_name = collection_name
         self.description = description
         self.base_external_url = base_external_url
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
 
     def run(self):
         try:
@@ -131,20 +162,14 @@ class GeneratorThread(QThread):
             seen = set()
             provenance = []
 
-            max_possible = self.project.max_unique()
-            target = min(self.supply, max_possible)
-
+            target = min(self.supply, self.project.max_unique())
             retries_limit = target * 50 if target > 0 else 1000
             retries = 0
             generated = 0
             token_id = 1
 
-            while generated < target and retries < retries_limit:
-                picks: List[tuple[str, Item]] = []
-                for layer in self.project.layers:
-                    item = choose_weighted(layer.items) if self.project.enable_rarity else random.choice(layer.items)
-                    picks.append((layer.name, item))
-
+            while generated < target and retries < retries_limit and not self._stop:
+                picks = pick_traits(self.project)
                 traits_key = "|".join(f"{ln}:{it.name}" for ln, it in picks)
                 traits_hash = hashlib.sha256(traits_key.encode("utf-8")).hexdigest()
                 if traits_hash in seen:
@@ -152,8 +177,7 @@ class GeneratorThread(QThread):
                     continue
                 seen.add(traits_hash)
 
-                img_paths = [it.path for _, it in picks]
-                img = composite_images(img_paths, size)
+                img = composite_images([it.path for _, it in picks], size)
                 img_path = os.path.join(self.out_dir, "images", f"{token_id}.png")
                 img.save(img_path, "PNG")
 
@@ -161,349 +185,602 @@ class GeneratorThread(QThread):
                     image_hash = hashlib.sha256(f.read()).hexdigest()
                 provenance.append({"tokenId": token_id, "imageHash": image_hash, "traitsHash": traits_hash})
 
-                attributes = [{"trait_type": ln, "value": it.name} for ln, it in picks]
                 metadata = {
                     "name": f"{self.collection_name} #{token_id}",
                     "description": self.description,
                     "image": f"ipfs://REPLACE_IMAGES_CID/{token_id}.png",
-                    "external_url": f"{self.base_external_url}/nft/{token_id}".rstrip("/"),
-                    "attributes": attributes
+                    "external_url": f"{self.base_external_url.rstrip('/')}/nft/{token_id}",
+                    "attributes": [{"trait_type": ln, "value": it.name} for ln, it in picks],
                 }
-                meta_path = os.path.join(self.out_dir, "metadata", f"{token_id}.json")
-                with open(meta_path, "w", encoding="utf-8") as f:
+                with open(os.path.join(self.out_dir, "metadata", f"{token_id}.json"), "w", encoding="utf-8") as f:
                     json.dump(metadata, f, ensure_ascii=False, indent=2)
 
                 generated += 1
-                self.progress.emit(generated, target)
+                self.progress.emit(generated, target, img_path)
                 token_id += 1
 
-            prov_path = os.path.join(self.out_dir, "_provenance.json")
-            with open(prov_path, "w", encoding="utf-8") as f:
+            with open(os.path.join(self.out_dir, "_provenance.json"), "w", encoding="utf-8") as f:
                 json.dump({"editionSize": generated, "provenance": provenance}, f, ensure_ascii=False, indent=2)
 
-            if generated < target:
-                self.error.emit(f"Stopped early after {generated} unique images (max combinations likely reached).")
-            self.finished_ok.emit(self.out_dir)
+            if generated < target and not self._stop:
+                self.error.emit(f"Stopped after {generated} unique images (max combinations likely reached).")
+            self.finished_ok.emit(self.out_dir, generated)
         except Exception as e:
             self.error.emit(str(e))
+
+# ---------------------------------------------------------------- styling
+
+CYAN = "#00E5FF"
+MAGENTA = "#FF2BD6"
+BG = "#090B10"
+CARD = "#10131A"
+LINE = "#1E2431"
+TEXT = "#E6E9EF"
+MUTED = "#7C8597"
+
+QSS = f"""
+* {{ font-family: "Segoe UI", "Inter", "Helvetica Neue", sans-serif; font-size: 13px; color: {TEXT}; }}
+QWidget#root {{ background: {BG}; }}
+QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; border: none; }}
+QFrame[card="true"] {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 16px; }}
+QLabel {{ background: transparent; }}
+QLabel[role="h"] {{ font-size: 11px; font-weight: 700; letter-spacing: 2px; color: {MUTED}; }}
+QLabel[role="title"] {{ font-size: 20px; font-weight: 700; }}
+QLabel[role="muted"] {{ color: {MUTED}; }}
+QLabel[role="badge"] {{ background: #1A2030; color: {CYAN}; border-radius: 9px; padding: 2px 9px;
+                        font-size: 11px; font-weight: 700; }}
+QLabel[role="stat"] {{ font-family: "Cascadia Mono", "Consolas", monospace; font-size: 30px; font-weight: 800; color: {CYAN}; }}
+QLabel[role="chip"] {{ background: #161B26; border: 1px solid {LINE}; border-radius: 10px; padding: 3px 9px;
+                       font-size: 11px; color: #C9D1E0; }}
+
+QPushButton {{ background: #171C27; border: 1px solid #262D3D; border-radius: 10px; padding: 8px 14px; font-weight: 600; }}
+QPushButton:hover {{ border-color: {CYAN}; background: #1B2230; }}
+QPushButton:pressed {{ background: #0F141D; }}
+QPushButton:disabled {{ color: #4B5263; border-color: #1C212C; }}
+QPushButton[ghost="true"] {{ background: transparent; border: 1px solid transparent; color: {MUTED}; padding: 6px 10px; }}
+QPushButton[ghost="true"]:hover {{ color: {TEXT}; border-color: #262D3D; background: #141925; }}
+QPushButton#primary {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {CYAN}, stop:1 {MAGENTA});
+    color: #05060A; border: none; border-radius: 12px; padding: 12px; font-size: 15px; font-weight: 800; letter-spacing: 1px;
+}}
+QPushButton#primary:hover {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #5CF0FF, stop:1 #FF6BE3); }}
+QPushButton#primary:disabled {{ background: #1D2330; color: {MUTED}; }}
+
+QLineEdit, QSpinBox {{ background: #0B0E14; border: 1px solid #232A38; border-radius: 9px; padding: 8px 10px;
+                       selection-background-color: {CYAN}; selection-color: #000; }}
+QLineEdit:focus, QSpinBox:focus {{ border-color: {CYAN}; }}
+QSpinBox::up-button, QSpinBox::down-button {{ width: 0; border: none; }}
+
+QCheckBox {{ spacing: 10px; }}
+QCheckBox::indicator {{ width: 36px; height: 20px; border-radius: 10px; background: #232A38; }}
+QCheckBox::indicator:checked {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {CYAN}, stop:1 {MAGENTA}); }}
+
+QListWidget {{ background: transparent; border: none; outline: none; }}
+QListWidget::item {{ border-radius: 10px; margin: 2px 0; }}
+QListWidget::item:hover {{ background: #151A25; }}
+QListWidget::item:selected {{ background: rgba(0, 229, 255, 0.10); border: 1px solid rgba(0, 229, 255, 0.45); }}
+
+QTableWidget {{ background: transparent; border: none; gridline-color: transparent; outline: none;
+                alternate-background-color: #0D1017; selection-background-color: rgba(0, 229, 255, 0.12); }}
+QTableWidget::item {{ padding: 6px; border: none; }}
+QTableWidget::item:selected {{ color: {TEXT}; }}
+QHeaderView {{ background: {CARD}; border: none; }}
+QHeaderView::section {{ background: {CARD}; color: {MUTED}; border: none; border-bottom: 1px solid {LINE};
+                        padding: 8px 6px; font-size: 11px; font-weight: 700; letter-spacing: 1px; }}
+QTableCornerButton::section {{ background: {CARD}; border: none; }}
+
+QProgressBar {{ background: #161B26; border: none; border-radius: 6px; height: 12px; text-align: center; color: transparent; }}
+QProgressBar::chunk {{ border-radius: 6px;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {CYAN}, stop:1 {MAGENTA}); }}
+
+QScrollBar:vertical {{ background: transparent; width: 8px; margin: 4px; }}
+QScrollBar::handle:vertical {{ background: #2A3142; border-radius: 4px; min-height: 30px; }}
+QScrollBar::handle:vertical:hover {{ background: {CYAN}; }}
+QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ height: 0; background: none; }}
+QScrollBar:horizontal {{ height: 0; }}
+QToolTip {{ background: {CARD}; color: {TEXT}; border: 1px solid {CYAN}; padding: 6px; border-radius: 6px; }}
+QMessageBox, QInputDialog {{ background: {CARD}; }}
+"""
+
+def card() -> QFrame:
+    f = QFrame()
+    f.setProperty("card", True)
+    return f
+
+def label(text: str, role: str = "") -> QLabel:
+    l = QLabel(text)
+    if role:
+        l.setProperty("role", role)
+    return l
+
+def ghost(text: str, tip: str = "") -> QPushButton:
+    b = QPushButton(text)
+    b.setProperty("ghost", True)
+    b.setCursor(Qt.PointingHandCursor)
+    if tip:
+        b.setToolTip(tip)
+    return b
+
+# ---------------------------------------------------------------- main window
 
 class NFTGui(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("NFT Generator — Saif Edition")
-        self.resize(1200, 720)
-
+        self.setObjectName("root")
+        self.setWindowTitle("TraitEngine — Generative NFT Studio")
+        self.resize(1440, 880)
         self.project = Project()
+        self.worker: GeneratorThread | None = None
+        self.icon_cache: dict[str, QIcon] = {}
+        self.shown_max = 0
+        self.gen_started = 0.0
+        self.last_out = ""
 
-        main = QHBoxLayout(self)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 12, 18, 14)
+        root.setSpacing(12)
+        root.addLayout(self._build_header())
 
-        splitter = QSplitter(self)
-        main.addWidget(splitter)
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        body.addWidget(self._build_layers_panel(), 0)
+        center = QVBoxLayout(); center.setSpacing(16)
+        center.addWidget(self._build_traits_panel(), 1)
+        center.addWidget(self._build_collection_card(), 0)
+        body.addLayout(center, 1)
+        body.addWidget(self._build_side_panel(), 0)
+        root.addLayout(body, 1)
 
-        # Left panel: Layers list + buttons
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
+        self.count_anim = QVariantAnimation(self)
+        self.count_anim.setDuration(1400)
+        self.count_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self.count_anim.valueChanged.connect(lambda v: self.stat_value.setText(f"{int(v):,}"))
+
+        self.refresh_layers()
+        self.update_stats()
+
+    # ---------- header
+    def _build_header(self):
+        h = QHBoxLayout()
+        logo = QLabel(f'<span style="font-size:24px;font-weight:800;letter-spacing:3px;color:{TEXT}">TRAIT</span>'
+                      f'<span style="font-size:24px;font-weight:800;letter-spacing:3px;color:{CYAN}">ENGINE</span>')
+        sub = label("Generative NFT studio  ·  100% offline  ·  no limits", "muted")
+        col = QVBoxLayout(); col.setSpacing(0)
+        col.addWidget(logo); col.addWidget(sub)
+        h.addLayout(col)
+        h.addStretch(1)
+        self.toast = label("", "muted")
+        h.addWidget(self.toast)
+        h.addSpacing(12)
+        btn_load = QPushButton("Load Project"); btn_load.clicked.connect(self.load_project)
+        btn_save = QPushButton("Save Project"); btn_save.clicked.connect(self.save_project)
+        for b in (btn_load, btn_save):
+            b.setCursor(Qt.PointingHandCursor)
+            h.addWidget(b)
+        return h
+
+    # ---------- left: layers
+    def _build_layers_panel(self):
+        c = card(); c.setFixedWidth(290)
+        v = QVBoxLayout(c); v.setContentsMargins(16, 16, 16, 16); v.setSpacing(10)
+        top = QHBoxLayout()
+        top.addWidget(label("LAYERS", "h"))
+        top.addStretch(1)
+        top.addWidget(label("bottom → top", "muted"))
+        v.addLayout(top)
 
         self.layers_list = QListWidget()
         self.layers_list.currentRowChanged.connect(self.on_layer_selected)
-        left_layout.addWidget(QLabel("Layers (bottom ➜ top)"))
-        left_layout.addWidget(self.layers_list)
+        v.addWidget(self.layers_list, 1)
 
-        btns_layout = QHBoxLayout()
-        btn_add_layer = QPushButton("Add Layer")
-        btn_add_layer.clicked.connect(self.add_layer)
-        btn_rename_layer = QPushButton("Rename")
-        btn_rename_layer.clicked.connect(self.rename_layer)
-        btn_del_layer = QPushButton("Delete")
-        btn_del_layer.clicked.connect(self.delete_layer)
-        btn_up = QPushButton("↑")
-        btn_up.clicked.connect(lambda: self.move_layer(-1))
-        btn_down = QPushButton("↓")
-        btn_down.clicked.connect(lambda: self.move_layer(1))
-        btns_layout.addWidget(btn_add_layer)
-        btns_layout.addWidget(btn_rename_layer)
-        btns_layout.addWidget(btn_del_layer)
-        btns_layout.addWidget(btn_up)
-        btns_layout.addWidget(btn_down)
-        left_layout.addLayout(btns_layout)
+        row1 = QHBoxLayout(); row1.setSpacing(8)
+        b_add = QPushButton("+ Layer"); b_add.clicked.connect(self.add_layer)
+        b_folder = QPushButton("+ From Folder"); b_folder.clicked.connect(self.add_layer_from_folder)
+        b_folder.setToolTip("Create a layer from every PNG/WebP in a folder")
+        row1.addWidget(b_add); row1.addWidget(b_folder)
+        v.addLayout(row1)
 
-        # Save/Load project
-        io_layout = QHBoxLayout()
-        btn_save = QPushButton("Save Project")
-        btn_save.clicked.connect(self.save_project)
-        btn_load = QPushButton("Load Project")
-        btn_load.clicked.connect(self.load_project)
-        io_layout.addWidget(btn_save)
-        io_layout.addWidget(btn_load)
-        left_layout.addLayout(io_layout)
+        row2 = QHBoxLayout(); row2.setSpacing(2)
+        b_ren = ghost("Rename"); b_ren.clicked.connect(self.rename_layer)
+        b_del = ghost("Delete"); b_del.clicked.connect(self.delete_layer)
+        b_up = ghost("▲", "Move layer up the stack"); b_up.clicked.connect(lambda: self.move_layer(-1))
+        b_dn = ghost("▼", "Move layer down the stack"); b_dn.clicked.connect(lambda: self.move_layer(1))
+        for b in (b_ren, b_del): row2.addWidget(b)
+        row2.addStretch(1)
+        row2.addWidget(b_up); row2.addWidget(b_dn)
+        v.addLayout(row2)
+        return c
 
-        # Center/right: Items table + controls
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-
-        self.layer_title = QLabel("Layer: —")
-        right_layout.addWidget(self.layer_title)
+    # ---------- center: traits
+    def _build_traits_panel(self):
+        c = card()
+        v = QVBoxLayout(c); v.setContentsMargins(18, 16, 18, 16); v.setSpacing(10)
+        top = QHBoxLayout()
+        col = QVBoxLayout(); col.setSpacing(2)
+        col.addWidget(label("TRAITS", "h"))
+        self.layer_title = label("Select a layer", "title")
+        col.addWidget(self.layer_title)
+        top.addLayout(col)
+        top.addStretch(1)
+        b_add = QPushButton("+ Add Images"); b_add.clicked.connect(self.add_items_to_layer)
+        b_rm = ghost("Remove Selected"); b_rm.clicked.connect(self.remove_selected_items)
+        top.addWidget(b_rm); top.addWidget(b_add)
+        v.addLayout(top)
 
         self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["Image", "Name", "Weight (%)"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setHorizontalHeaderLabels(["TRAIT", "NAME", "WEIGHT"])
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Fixed); self.table.setColumnWidth(0, 96)
+        hh.setSectionResizeMode(1, QHeaderView.Stretch)
+        hh.setSectionResizeMode(2, QHeaderView.Fixed); self.table.setColumnWidth(2, 110)
+        hh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(76)
+        self.table.setIconSize(QSize(72, 72))
+        self.table.setShowGrid(False)
+        self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        right_layout.addWidget(self.table)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.table.itemChanged.connect(self.on_item_changed)
+        v.addWidget(self.table, 1)
+        self.empty_hint = label("Add a layer, then drop in transparent PNGs — or Load Project.", "muted")
+        self.empty_hint.setAlignment(Qt.AlignCenter)
+        v.addWidget(self.empty_hint)
+        return c
 
-        item_btns = QHBoxLayout()
-        btn_add_items = QPushButton("Add Images")
-        btn_add_items.clicked.connect(self.add_items_to_layer)
-        btn_remove_item = QPushButton("Remove Selected")
-        btn_remove_item.clicked.connect(self.remove_selected_items)
-        item_btns.addWidget(btn_add_items)
-        item_btns.addWidget(btn_remove_item)
-        right_layout.addLayout(item_btns)
-
-        # Config + Generate
-        form = QFormLayout()
-        self.width_spin = QSpinBox(); self.width_spin.setRange(128, 8192); self.width_spin.setValue(self.project.width)
-        self.height_spin = QSpinBox(); self.height_spin.setRange(128, 8192); self.height_spin.setValue(self.project.height)
-        self.enable_rarity = QCheckBox("Enable rarity weights"); self.enable_rarity.setChecked(True)
-        self.collection_name = QLineEdit("Saif Collection")
+    def _build_collection_card(self):
+        cc = card(); g = QGridLayout(cc); g.setContentsMargins(18, 14, 18, 14); g.setHorizontalSpacing(12); g.setVerticalSpacing(8)
+        g.addWidget(label("COLLECTION", "h"), 0, 0, 1, 4)
+        self.collection_name = QLineEdit("TraitEngine Genesis")
         self.description = QLineEdit("Generative collection")
         self.external_url = QLineEdit("https://example.com")
+        self.width_spin = QSpinBox(); self.width_spin.setRange(128, 8192); self.width_spin.setValue(1024)
+        self.height_spin = QSpinBox(); self.height_spin.setRange(128, 8192); self.height_spin.setValue(1024)
+        self.enable_rarity = QCheckBox("Rarity weights"); self.enable_rarity.setChecked(True)
+        self.enable_rarity.setCursor(Qt.PointingHandCursor)
+        g.addWidget(label("Name", "muted"), 1, 0); g.addWidget(self.collection_name, 1, 1)
+        g.addWidget(label("Description", "muted"), 1, 2); g.addWidget(self.description, 1, 3)
+        g.addWidget(label("URL", "muted"), 2, 0); g.addWidget(self.external_url, 2, 1)
+        sz = QHBoxLayout(); sz.setSpacing(6)
+        sz.addWidget(self.width_spin); sz.addWidget(label("×", "muted")); sz.addWidget(self.height_spin)
+        sz.addSpacing(14); sz.addWidget(self.enable_rarity); sz.addStretch(1)
+        g.addWidget(label("Size", "muted"), 2, 2); g.addLayout(sz, 2, 3)
+        out_row = QHBoxLayout(); out_row.setSpacing(8)
+        self.out_dir = QLineEdit(); self.out_dir.setPlaceholderText("Where the NFTs go…")
+        b_out = QPushButton("Browse"); b_out.clicked.connect(self.choose_out_folder)
+        out_row.addWidget(self.out_dir, 1); out_row.addWidget(b_out)
+        g.addWidget(label("Output", "muted"), 3, 0); g.addLayout(out_row, 3, 1, 1, 3)
+        g.setColumnStretch(1, 1); g.setColumnStretch(3, 1)
+        
+        return cc
 
-        form.addRow("Width", self.width_spin)
-        form.addRow("Height", self.height_spin)
-        form.addRow("", self.enable_rarity)
-        form.addRow("Collection Name", self.collection_name)
-        form.addRow("Description", self.description)
-        form.addRow("External URL", self.external_url)
+    # ---------- right: preview, stats, generate
+    def _build_side_panel(self):
+        scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setFixedWidth(372)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget(); scroll.setWidget(inner)
+        v = QVBoxLayout(inner); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(12)
 
-        right_layout.addLayout(form)
+        # preview
+        pc = card(); pv = QVBoxLayout(pc); pv.setContentsMargins(16, 12, 16, 12); pv.setSpacing(8)
+        ph = QHBoxLayout()
+        self.preview_caption = label("PREVIEW", "h")
+        ph.addWidget(self.preview_caption); ph.addStretch(1)
+        self.shuffle_btn = QPushButton("⟳ Shuffle"); self.shuffle_btn.clicked.connect(self.shuffle_preview)
+        self.shuffle_btn.setCursor(Qt.PointingHandCursor)
+        ph.addWidget(self.shuffle_btn)
+        pv.addLayout(ph)
+        self.preview = QLabel(); self.preview.setFixedSize(250, 250); self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setStyleSheet(f"background:#0B0E14; border:1px solid {LINE}; border-radius:12px; color:{MUTED};")
+        self.preview.setText("No layers yet")
+        pv.addWidget(self.preview, 0, Qt.AlignHCenter)
+        self.preview_traits = label("", "muted"); self.preview_traits.setWordWrap(True)
+        self.preview_traits.setStyleSheet("font-size:11px;")
+        pv.addWidget(self.preview_traits)
+        v.addWidget(pc)
 
-        gen_layout = QHBoxLayout()
-        self.supply_spin = QSpinBox(); self.supply_spin.setRange(1, 999999); self.supply_spin.setValue(50)
-        self.max_label = QLabel("Max unique: 0")
-        self.out_btn = QPushButton("Choose Output Folder")
-        self.out_btn.clicked.connect(self.choose_out_folder)
-        self.out_dir = QLineEdit(); self.out_dir.setPlaceholderText("Output folder...")
-        self.generate_btn = QPushButton("Generate")
+        # stats
+        sc = card(); sv = QVBoxLayout(sc); sv.setContentsMargins(18, 12, 18, 12); sv.setSpacing(2)
+        sv.addWidget(label("POSSIBLE UNIQUE NFTs", "h"))
+        self.stat_value = label("0", "stat")
+        sv.addWidget(self.stat_value)
+        self.stat_formula = label("", "muted"); self.stat_formula.setWordWrap(True)
+        sv.addWidget(self.stat_formula)
+        v.addWidget(sc)
+
+        # generate
+        gc = card(); gv = QVBoxLayout(gc); gv.setContentsMargins(18, 12, 18, 14); gv.setSpacing(8)
+        r = QHBoxLayout(); r.setSpacing(8)
+        r.addWidget(label("GENERATE", "h")); r.addStretch(1)
+        r.addWidget(label("Supply", "muted"))
+        self.supply_spin = QSpinBox(); self.supply_spin.setRange(1, 999999); self.supply_spin.setValue(100)
+        self.supply_spin.setFixedWidth(100)
+        r.addWidget(self.supply_spin)
+        gv.addLayout(r)
+        self.generate_btn = QPushButton("GENERATE"); self.generate_btn.setObjectName("primary")
+        self.generate_btn.setCursor(Qt.PointingHandCursor)
         self.generate_btn.clicked.connect(self.generate)
-        gen_layout.addWidget(QLabel("Supply"))
-        gen_layout.addWidget(self.supply_spin)
-        gen_layout.addWidget(self.max_label)
-        gen_layout.addWidget(self.out_btn)
-        gen_layout.addWidget(self.out_dir, 1)
-        gen_layout.addWidget(self.generate_btn)
-        right_layout.addLayout(gen_layout)
+        gv.addWidget(self.generate_btn)
+        self.progress = QProgressBar(); self.progress.setValue(0); self.progress.setFixedHeight(12)
+        gv.addWidget(self.progress)
+        sr = QHBoxLayout()
+        self.progress_text = label("Ready", "muted")
+        sr.addWidget(self.progress_text); sr.addStretch(1)
+        self.open_btn = ghost("Open Folder ↗"); self.open_btn.setEnabled(False)
+        self.open_btn.clicked.connect(self.open_output)
+        sr.addWidget(self.open_btn)
+        gv.addLayout(sr)
+        v.addWidget(gc)
+        v.addStretch(1)
+        return scroll
 
-        self.progress = QProgressBar(); self.progress.setValue(0)
-        right_layout.addWidget(self.progress)
+    # ================================================================ helpers
+    def flash(self, msg: str):
+        self.toast.setText(msg)
+        QTimer.singleShot(5000, lambda: self.toast.setText("") if self.toast.text() == msg else None)
 
-        splitter.addWidget(left)
-        splitter.addWidget(right)
-        splitter.setSizes([300, 900])
+    def icon_for(self, path: str) -> QIcon:
+        ic = self.icon_cache.get(path)
+        if ic is None:
+            pix = QPixmap(path)
+            ic = QIcon(pix.scaled(QSize(144, 144), Qt.KeepAspectRatio, Qt.SmoothTransformation)) if not pix.isNull() else QIcon()
+            self.icon_cache[path] = ic
+        return ic
 
-        self.refresh_layers()
-        self.update_max_label()
+    def ask_name(self, title: str, default: str = "") -> str:
+        name, ok = QInputDialog.getText(self, title, "Layer name:", text=default)
+        return name.strip() if ok else ""
 
-    # ===== Layer operations =====
+    # ================================================================ layers
     def add_layer(self):
-        # lightweight name input via file dialog name hack
-        name, _ = QFileDialog.getSaveFileName(self, "Name your layer (type a name and Cancel)", "", "")
-        layer_name = Path(name).name if name else f"Layer {len(self.project.layers)+1}"
-        self.project.layers.append(Layer(layer_name))
-        self.refresh_layers()
+        name = self.ask_name("New layer", f"Layer {len(self.project.layers) + 1}")
+        if not name: return
+        self.project.layers.append(Layer(name))
+        self.refresh_layers(select=len(self.project.layers) - 1)
+
+    def add_layer_from_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Pick a folder of trait images")
+        if not d: return
+        files = sorted(p for p in Path(d).iterdir() if p.suffix.lower() in IMG_EXT)
+        if not files:
+            self.flash("No PNG/WebP files in that folder"); return
+        layer = Layer(Path(d).name, [Item(str(p), p.stem, 1.0) for p in files])
+        self.project.layers.append(layer)
+        self.refresh_layers(select=len(self.project.layers) - 1)
+        self.flash(f"Imported {len(files)} traits into “{layer.name}”")
+        self.shuffle_preview()
 
     def rename_layer(self):
         row = self.layers_list.currentRow()
         if row < 0: return
-        name, _ = QFileDialog.getSaveFileName(self, "New layer name (type then Cancel)", "", "")
+        name = self.ask_name("Rename layer", self.project.layers[row].name)
         if name:
-            self.project.layers[row].name = Path(name).name
-            self.refresh_layers()
+            self.project.layers[row].name = name
+            self.refresh_layers(select=row)
 
     def delete_layer(self):
         row = self.layers_list.currentRow()
         if row < 0: return
         del self.project.layers[row]
-        self.refresh_layers()
+        self.refresh_layers(select=min(row, len(self.project.layers) - 1))
 
     def move_layer(self, delta: int):
         row = self.layers_list.currentRow()
-        if row < 0: return
         new = row + delta
-        if 0 <= new < len(self.project.layers):
-            self.project.layers[row], self.project.layers[new] = self.project.layers[new], self.project.layers[row]
-        self.refresh_layers()
-        self.layers_list.setCurrentRow(new)
+        if row < 0 or not (0 <= new < len(self.project.layers)): return
+        L = self.project.layers
+        L[row], L[new] = L[new], L[row]
+        self.refresh_layers(select=new)
 
-    def refresh_layers(self):
+    def _layer_row_widget(self, idx: int, layer: Layer) -> QWidget:
+        w = QWidget()
+        h = QHBoxLayout(w); h.setContentsMargins(12, 9, 12, 9); h.setSpacing(10)
+        num = label(f"{idx + 1:02d}", "muted"); num.setFixedWidth(22)
+        name = QLabel(layer.name); name.setStyleSheet("font-weight:600; font-size:14px;")
+        badge = label(str(len(layer.items)), "badge")
+        h.addWidget(num); h.addWidget(name, 1); h.addWidget(badge)
+        return w
+
+    def refresh_layers(self, select: int | None = None):
+        cur = self.layers_list.currentRow() if select is None else select
+        self.layers_list.blockSignals(True)
         self.layers_list.clear()
-        for l in self.project.layers:
-            self.layers_list.addItem(QListWidgetItem(l.name))
-        if self.project.layers and self.layers_list.currentRow() < 0:
-            self.layers_list.setCurrentRow(0)
-        self.update_max_label()
+        for i, l in enumerate(self.project.layers):
+            it = QListWidgetItem()
+            it.setSizeHint(QSize(240, 46))
+            self.layers_list.addItem(it)
+            self.layers_list.setItemWidget(it, self._layer_row_widget(i, l))
+        self.layers_list.blockSignals(False)
+        if self.project.layers:
+            self.layers_list.setCurrentRow(max(0, min(cur if cur is not None else 0, len(self.project.layers) - 1)))
+        self.populate_items_table()
+        self.update_stats()
 
     def on_layer_selected(self, row: int):
         self.populate_items_table()
 
+    # ================================================================ traits
     def populate_items_table(self):
         self.table.blockSignals(True)
         self.table.setRowCount(0)
         row = self.layers_list.currentRow()
-        if row < 0 or row >= len(self.project.layers):
-            self.layer_title.setText("Layer: —")
+        has = 0 <= row < len(self.project.layers)
+        self.empty_hint.setVisible(not has or not self.project.layers[row].items)
+        if not has:
+            self.layer_title.setText("Select a layer")
             self.table.blockSignals(False)
             return
         layer = self.project.layers[row]
-        self.layer_title.setText(f"Layer: {layer.name}")
+        self.layer_title.setText(f"{layer.name}  ·  {len(layer.items)} traits")
         self.table.setRowCount(len(layer.items))
         for i, it in enumerate(layer.items):
             icon_item = QTableWidgetItem()
             if os.path.exists(it.path):
-                pix = QPixmap(it.path)
-                if not pix.isNull():
-                    icon_item.setIcon(QIcon(pix.scaled(QSize(64, 64), Qt.KeepAspectRatio, Qt.SmoothTransformation)))
+                icon_item.setIcon(self.icon_for(it.path))
+            icon_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(i, 0, icon_item)
-
-            name_item = QTableWidgetItem(it.name)
-            self.table.setItem(i, 1, name_item)
-
-            weight_item = QTableWidgetItem(str(it.weight))
-            self.table.setItem(i, 2, weight_item)
+            self.table.setItem(i, 1, QTableWidgetItem(it.name))
+            w = QTableWidgetItem(f"{it.weight:g}")
+            w.setTextAlignment(Qt.AlignCenter)
+            self.table.setItem(i, 2, w)
         self.table.blockSignals(False)
-        self.table.itemChanged.connect(self.on_item_changed)
-        self.update_max_label()
 
     def on_item_changed(self, item: QTableWidgetItem):
         row = self.layers_list.currentRow()
         if row < 0: return
         layer = self.project.layers[row]
-        r = item.row(); c = item.column()
-        if r < 0 or r >= len(layer.items): return
+        r, c = item.row(), item.column()
+        if not (0 <= r < len(layer.items)): return
         if c == 1:
-            layer.items[r].name = self.table.item(r, c).text()
+            layer.items[r].name = item.text()
         elif c == 2:
             try:
-                layer.items[r].weight = float(self.table.item(r, c).text())
+                layer.items[r].weight = max(0.0, float(item.text()))
             except ValueError:
                 layer.items[r].weight = 1.0
-                self.table.item(r, c).setText("1.0")
-        self.update_max_label()
+                self.table.blockSignals(True); item.setText("1"); self.table.blockSignals(False)
 
     def add_items_to_layer(self):
         row = self.layers_list.currentRow()
-        if row < 0: return
+        if row < 0:
+            self.flash("Add or select a layer first"); return
         files, _ = QFileDialog.getOpenFileNames(self, "Add images", "", "Images (*.png *.webp)")
         for f in files:
             self.project.layers[row].items.append(Item(path=f, name=Path(f).stem, weight=1.0))
-        self.populate_items_table()
+        if files:
+            self.refresh_layers(select=row)
+            self.shuffle_preview()
 
     def remove_selected_items(self):
         row = self.layers_list.currentRow()
         if row < 0: return
         layer = self.project.layers[row]
-        selected = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
-        for idx in selected:
+        for idx in sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True):
             if 0 <= idx < len(layer.items):
                 del layer.items[idx]
-        self.populate_items_table()
+        self.refresh_layers(select=row)
 
+    # ================================================================ stats & preview
+    def update_stats(self):
+        counts = self.project.counts()
+        target = self.project.max_unique()
+        self.stat_formula.setText(" × ".join(str(c) for c in counts) if counts else "Add layers to see the math")
+        self.count_anim.stop()
+        self.count_anim.setStartValue(int(self.shown_max))
+        self.count_anim.setEndValue(int(target))
+        self.shown_max = target
+        self.count_anim.start()
+
+    def shuffle_preview(self):
+        self.sync_project_fields()
+        if not self.project.layers or any(len(l.items) == 0 for l in self.project.layers):
+            self.preview.setPixmap(QPixmap()); self.preview.setText("Add traits to every layer")
+            self.preview_traits.setText("")
+            return
+        try:
+            picks = pick_traits(self.project)
+            img = composite_images([it.path for _, it in picks], (self.preview.width() * 2, self.preview.height() * 2))
+            pm = pil_to_pixmap(img).scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self.preview.setPixmap(pm)
+            self.preview_caption.setText("PREVIEW")
+            self.preview_traits.setText("   ".join(f"<b style='color:{CYAN}'>{ln}</b> {it.name}" for ln, it in picks))
+        except Exception as e:
+            self.preview.setText(f"Preview failed:\n{e}")
+
+    # ================================================================ project io
     def save_project(self):
         self.sync_project_fields()
         path, _ = QFileDialog.getSaveFileName(self, "Save Project", "", "JSON (*.json)")
         if not path: return
         with open(path, "w", encoding="utf-8") as f:
             f.write(self.project.to_json())
-        QMessageBox.information(self, "Saved", "Project saved.")
+        self.flash(f"Saved  ·  {Path(path).name}")
 
     def load_project(self):
         path, _ = QFileDialog.getOpenFileName(self, "Load Project", "", "JSON (*.json)")
-        if not path: return
+        if path:
+            self.load_project_file(path)
+
+    def load_project_file(self, path: str):
         with open(path, "r", encoding="utf-8") as f:
             self.project = Project.from_json(f.read())
         self.width_spin.setValue(self.project.width)
         self.height_spin.setValue(self.project.height)
         self.enable_rarity.setChecked(self.project.enable_rarity)
-        self.refresh_layers()
-        self.populate_items_table()
-        QMessageBox.information(self, "Loaded", "Project loaded.")
+        self.refresh_layers(select=0)
+        traits = sum(self.project.counts())
+        self.flash(f"Loaded  ·  {len(self.project.layers)} layers  ·  {traits} traits")
+        self.shuffle_preview()
 
     def sync_project_fields(self):
         self.project.width = self.width_spin.value()
         self.project.height = self.height_spin.value()
         self.project.enable_rarity = self.enable_rarity.isChecked()
-        row = self.layers_list.currentRow()
-        if 0 <= row < len(self.project.layers):
-            layer = self.project.layers[row]
-            for r in range(self.table.rowCount()):
-                name_item = self.table.item(r, 1)
-                weight_item = self.table.item(r, 2)
-                if name_item: layer.items[r].name = name_item.text()
-                if weight_item:
-                    try: layer.items[r].weight = float(weight_item.text())
-                    except ValueError: layer.items[r].weight = 1.0
 
-    def update_max_label(self):
-        counts = self.project.counts()
-        max_unique = self.project.max_unique()
-        if counts:
-            expression = " × ".join(str(c) for c in counts)
-            self.max_label.setText(f"Max unique: {max_unique:,}  ({expression})")
-            self.max_label.setToolTip(
-                "This is the total number of possible unique NFTs. "
-                "It is calculated by multiplying the number of items in each layer: "
-                f"{expression} = {max_unique:,}"
-            )
-        else:
-            self.max_label.setText("Max unique: 0")
-            self.max_label.setToolTip("")
-
+    # ================================================================ generate
     def choose_out_folder(self):
         d = QFileDialog.getExistingDirectory(self, "Select Output Folder")
         if d: self.out_dir.setText(d)
 
     def generate(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.stop(); return
         self.sync_project_fields()
-        if not self.project.layers or any(len(l.items)==0 for l in self.project.layers):
-            QMessageBox.warning(self, "Missing data", "Add layers and images first.")
-            return
+        if not self.project.layers or any(len(l.items) == 0 for l in self.project.layers):
+            QMessageBox.warning(self, "Missing data", "Add layers and images first."); return
         outdir = self.out_dir.text().strip()
         if not outdir:
-            QMessageBox.warning(self, "Output", "Choose an output folder.")
-            return
-        supply = int(self.supply_spin.value())
-        self.generate_btn.setEnabled(False)
+            QMessageBox.warning(self, "Output", "Choose an output folder."); return
 
-        self.worker = GeneratorThread(
-            project=self.project,
-            supply=supply,
-            out_dir=outdir,
-            collection_name=self.collection_name.text(),
-            description=self.description.text(),
-            base_external_url=self.external_url.text(),
-        )
+        self.generate_btn.setText("STOP")
+        self.open_btn.setEnabled(False)
+        self.progress.setValue(0)
+        self.gen_started = time.time()
+        self.preview_caption.setText("LIVE")
+        self.worker = GeneratorThread(self.project, int(self.supply_spin.value()), outdir,
+                                      self.collection_name.text(), self.description.text(), self.external_url.text())
         self.worker.progress.connect(self.on_progress)
         self.worker.finished_ok.connect(self.on_done)
         self.worker.error.connect(self.on_error)
         self.worker.start()
 
-    def on_progress(self, current: int, total: int):
-        self.progress.setMaximum(total if total > 0 else 1)
+    def on_progress(self, current: int, total: int, img_path: str):
+        self.progress.setMaximum(max(total, 1))
         self.progress.setValue(current)
+        elapsed = max(time.time() - self.gen_started, 1e-6)
+        self.progress_text.setText(f"{current} / {total}   ·   {current / elapsed:.1f} NFTs/s")
+        pm = QPixmap(img_path)
+        if not pm.isNull():
+            self.preview.setPixmap(pm.scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self.preview_caption.setText(f"LIVE  ·  #{current}")
 
-    def on_done(self, out_dir: str):
-        self.generate_btn.setEnabled(True)
-        QMessageBox.information(self, "Done", f"Images and metadata saved in:\n{out_dir}")
+    def on_done(self, out_dir: str, generated: int):
+        self.generate_btn.setText("GENERATE")
+        self.last_out = out_dir
+        self.open_btn.setEnabled(True)
+        secs = time.time() - self.gen_started
+        self.progress_text.setText(f"✓ {generated} unique NFTs in {secs:.1f}s")
+        self.flash(f"Done  ·  saved to {out_dir}")
 
     def on_error(self, msg: str):
-        self.generate_btn.setEnabled(True)
-        QMessageBox.warning(self, "Notice", msg)
+        self.generate_btn.setText("GENERATE")
+        self.flash(msg)
+        self.progress_text.setText(msg)
+
+    def open_output(self):
+        if self.last_out:
+            images = os.path.join(self.last_out, "images")
+            open_in_explorer(images if os.path.isdir(images) else self.last_out)
+
 
 def main():
-    app = QApplication([])
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(QSS)
     w = NFTGui()
     w.show()
+    if len(sys.argv) > 1 and sys.argv[1].endswith(".json") and os.path.exists(sys.argv[1]):
+        w.load_project_file(sys.argv[1])
     app.exec()
 
 if __name__ == "__main__":
