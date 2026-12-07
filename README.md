@@ -12,15 +12,15 @@ Whether you’re building a small art drop or a full generative collection, Trai
 
 ## Features
 
-- 🎨 **Layer System:** Add multiple layers and upload transparent PNGs for each trait.  
-- ⚖️ **Rarity Control:** Assign custom weights (%) to each item.  
-- 🔢 **Unique Generation:** Automatically avoids duplicate combinations.  
-- 🧮 **Max-Combinations Display:** Live calculation of total unique possible NFTs.  
-- 💾 **Metadata Export:** Generates JSON metadata files compatible with ERC-721 and IPFS.  
-- 🧠 **Smart Provenance:** Produces a `_provenance.json` file with trait + image hashes.  
-- 🧰 **Save/Load Projects:** Keep your collection setup in a `.json` project file.  
-- 🖼️ **Preview System:** Instantly preview the current layer combination before generation.  
-- 💻 **No Cloud Needed:** 100% local — no ads, no API calls, no internet required.
+-  **Layer System:** Add multiple layers and upload transparent PNGs for each trait.  
+-  **Rarity Control:** Assign custom weights (%) to each item.  
+-  **Unique Generation:** Automatically avoids duplicate combinations.  
+-  **Max-Combinations Display:** Live calculation of total unique possible NFTs.  
+-  **Metadata Export:** Generates JSON metadata files compatible with ERC-721 and IPFS.  
+-  **Smart Provenance:** Produces a `_provenance.json` file with trait + image hashes.  
+-  **Save/Load Projects:** Keep your collection setup in a `.json` project file.  
+-  **Preview System:** Instantly preview the current layer combination before generation.  
+-  **No Cloud Needed:** 100% local — no ads, no API calls, no internet required.
 
 ---
 
